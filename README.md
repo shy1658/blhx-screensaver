@@ -1,5 +1,18 @@
 # 碧蓝航线屏保（Windows 系统屏保）
 
+## 效果预览
+
+<p align="center">
+  <img src="screenshots/preview_qiershazhi.png" width="46%" alt="奇尔沙治 · SpringTime Data（设置端预览）">
+  <img src="screenshots/preview_yingrui.png" width="46%" alt="应瑞 · 碧波请夏（设置端预览）">
+</p>
+<p align="center"><sub>奇尔沙治 SpringTime Data（左） · 应瑞 碧波请夏（右），右下角为游戏同款时钟版式</sub></p>
+
+<p align="center">
+  <img src="screenshots/preview_dynamic.gif" width="72%" alt="动态立绘（Spine）屏保效果">
+</p>
+<p align="center"><sub>动态立绘实际运行效果（GIF 已压缩）</sub></p>
+
 把游戏内「待机屏保（Idle Screen）」做成 Windows 第三方屏保：全屏置顶、右下角时钟（版式与游戏一致）、
 显示秘书组所选角色的 Live2D / 动态立绘（Spine）/ 静态立绘。
 
@@ -33,6 +46,8 @@ blhx_screensaver/
 │  ├─ antiochus_scraper.user.js   油猴抓取脚本（浏览器下载素材，详见程序帮助页）
 │  └─ spine_helper/         烘焙脚本（bake.mjs + @esotericsoftware/spine-core + node_modules）
 ├─ build.py                 PyInstaller 打包（onefile，单 exe）
+├─ LICENSE                  MIT 开源许可证（仅覆盖代码，不含游戏素材）
+├─ screenshots/             README 效果预览截图
 └─ catalog.json             站点目录原始数据（重建 index.json 的数据源，本地保留、不入库）
 ```
 
@@ -109,7 +124,9 @@ python build.py                       # 生成 dist/BLHXScreensaverSettings.exe
 - **卸载**：设置里取消勾选「安装为系统屏保」并保存（或把 Windows 屏保设为「无」）；
   删除 `%APPDATA%\BLHXScreensaver\BLHXScreen.scr` 即彻底移除。
 
-## 版权
+## 许可证与版权
 
-游戏素材版权归蛮啾 / Yostar / bilibili 所有，本项目仅供个人自用，
-**请勿分发含素材的安装包**（exe 本身不含素材）。
+- **本项目源代码**采用 [MIT 许可证](LICENSE)，可自由参考、复用与贡献。
+- **游戏素材**（立绘 / Spine / Live2D / 图标等）版权归蛮啾 / Yostar / bilibili 所有，
+  不属于本许可证授权范围；本项目仅供个人自用，**请勿分发含素材的安装包**
+  （exe 本身不含素材，仓库内 `screenshots/` 仅为效果展示）。
