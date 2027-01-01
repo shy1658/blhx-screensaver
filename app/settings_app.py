@@ -11,15 +11,18 @@ import subprocess as sp
 import sys
 import time
 
-from PySide6.QtCore import QLockFile, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (QLockFile, QSettings, QStandardPaths, Qt, QThread,
+                            QTimer, Signal)
 from PySide6.QtGui import QColor, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
                                QDialog, QFileDialog, QFormLayout, QGridLayout,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMainWindow,
-                               QMessageBox, QProgressDialog, QPushButton, QSpinBox,
-                               QTabWidget, QTextBrowser, QTextEdit, QVBoxLayout, QWidget)
+                               QMessageBox, QProgressDialog, QPushButton, QScrollArea,
+                               QSpinBox, QTabWidget, QTextBrowser, QTextEdit,
+                               QVBoxLayout, QWidget)
 
+from . import auto_import
 from . import config as cfgmod
 from . import scanner
 from . import sys_saver
@@ -161,9 +164,10 @@ class _BakeWorker(QThread):
 class BakeDialog(QDialog):
     """烘焙队列对话框：列出秘书组各换装的状态，勾选后后台烘焙并显示进度。"""
 
-    def __init__(self, parent, win):
+    def __init__(self, parent, win, extra_jobs=None):
         super().__init__(parent)
         self.win = win
+        self.extra_jobs = list(extra_jobs or [])
         self.worker = None
         self.setWindowTitle(f"{APP_TITLE} · 生成动态立绘缓存")
         self.resize(580, 440)
@@ -192,7 +196,13 @@ class BakeDialog(QDialog):
 
     def populate(self):
         self.lw.clear()
-        for label, status, skels, cache in self.win.collect_bake_jobs():
+        rows = self.win.collect_bake_jobs()
+        known = {r[0] for r in rows}
+        for r in self.extra_jobs:
+            if r[0] not in known:
+                rows.append(r)
+                known.add(r[0])
+        for label, status, skels, cache in rows:
             it = QListWidgetItem(f"{label}  —  {status}")
             it.setData(Qt.UserRole, (label, skels, cache))
             if status in ("待烘焙", "已烘焙"):
@@ -318,6 +328,194 @@ class _HealthDialog(QDialog):
         win = self.win
         if win is not None:
             win.toast("修复提示词已复制，粘贴给 AI 助手即可")
+
+
+class _AutoImportDialog(QDialog):
+    """自动导入：从下载目录（或自选目录）读取 __blhx__ 文件，命名未登记条目并落盘。"""
+
+    def __init__(self, parent, win):
+        super().__init__(parent)
+        self.win = win
+        self.result = None
+        self.result_summary = None
+        self.imported_groups = []
+        self._name_edits: dict = {}       # (skey, sid) -> (ship_edit, skin_edit)
+        self._ship_edits: dict = {}       # skey -> [ship_edit, ...]
+        self._bad_edits: list = []        # (ImportItem, QLineEdit)
+        self.setWindowTitle(f"{APP_TITLE} · 自动导入素材")
+        self.resize(720, 560)
+        lay = QVBoxLayout(self)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("来源目录"))
+        self.ed_src = QLineEdit()
+        default_src = (QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
+                       or os.path.expanduser("~/Downloads"))
+        self.ed_src.setText(
+            str(QSettings("BLHXScreensaver", "Settings")
+                .value("auto_import_dir", default_src)) or default_src)
+        row.addWidget(self.ed_src, 1)
+        b_browse = QPushButton("浏览…")
+        b_browse.clicked.connect(self.browse_src)
+        row.addWidget(b_browse)
+        b_scan = QPushButton("重新扫描")
+        b_scan.clicked.connect(self.scan)
+        row.addWidget(b_scan)
+        lay.addLayout(row)
+
+        hint = QLabel("读取目录中所有 __blhx__ 开头的抓取文件，按文件名编码直接移动到数据目录；"
+                      "未登记的角色/换装可在下方填写中文名并自动写入 index.json。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        self.lbl_summary = QLabel("")
+        lay.addWidget(self.lbl_summary)
+
+        self.scroll = QScrollArea(self)
+        self.scroll.setWidgetResizable(True)
+        self.form_host = QWidget()
+        self.form = QFormLayout(self.form_host)
+        self.scroll.setWidget(self.form_host)
+        lay.addWidget(self.scroll, 1)
+
+        foot = QHBoxLayout()
+        self.btn_ok = QPushButton("开始导入")
+        self.btn_ok.setObjectName("primary")
+        self.btn_ok.clicked.connect(self.do_import)
+        b_close = QPushButton("取消")
+        b_close.clicked.connect(self.reject)
+        foot.addStretch(1)
+        foot.addWidget(self.btn_ok)
+        foot.addWidget(b_close)
+        lay.addLayout(foot)
+        self.scan()
+
+    def browse_src(self):
+        d = QFileDialog.getExistingDirectory(self, "选择抓取文件所在目录",
+                                             self.ed_src.text().strip())
+        if d:
+            self.ed_src.setText(d)
+            self.scan()
+
+    def _clear_form(self):
+        while self.form.rowCount() > 0:
+            self.form.removeRow(0)
+        self._name_edits.clear()
+        self._ship_edits.clear()
+        self._bad_edits.clear()
+
+    def scan(self):
+        src = self.ed_src.text().strip()
+        if not os.path.isdir(src):
+            self.lbl_summary.setText("来源目录不存在，请点「浏览…」选择")
+            self.btn_ok.setEnabled(False)
+            return
+        try:
+            QSettings("BLHXScreensaver", "Settings").setValue("auto_import_dir", src)
+        except Exception:
+            pass
+        self.result = auto_import.scan_source(src, self.win.lib.index if self.win.lib else {})
+        self._clear_form()
+        groups = self.result["groups"]
+        items = self.result["items"]
+        bad = self.result["bad"]
+        new_skins = sum(1 for g in groups if not g.skin_known)
+        hx_groups = sum(1 for g in groups if g.hx)
+        self.lbl_summary.setText(
+            f"识别 {len(items)} 个文件 / {len(groups)} 套换装"
+            f"（新换装待命名 {new_skins} 套，和谐版 {hx_groups} 套）"
+            f"；忽略无关文件 {self.result['ignored_count']} 个"
+            + (f"；异常文件名 {len(bad)} 个" if bad else ""))
+        self.btn_ok.setEnabled(bool(items or bad))
+
+        for g in groups:
+            tag = "和谐版" if g.hx else "动态/立绘"
+            status = "已登记" if g.skin_known else "新换装 · 请命名"
+            label = (f"[{status}] {g.skey}/{g.sid} "
+                     f"（{tag}，{len(g.files)} 个文件"
+                     + (f"，{g.ship_name}" if g.ship_known else "，新角色") + "）")
+            row = QHBoxLayout()
+            ed_ship = QLineEdit()
+            ed_ship.setPlaceholderText("中文角色名（留空用拼音）")
+            ed_ship.setText(g.ship_name if g.ship_known else g.skey)
+            if g.ship_known:
+                ed_ship.setReadOnly(True)
+            ed_skin = QLineEdit()
+            ed_skin.setPlaceholderText("中文换装名")
+            ed_skin.setText(g.skin_name)
+            row.addWidget(QLabel("角色"))
+            row.addWidget(ed_ship, 1)
+            row.addWidget(QLabel("换装"))
+            row.addWidget(ed_skin, 1)
+            host = QWidget()
+            host.setLayout(row)
+            self.form.addRow(label, host)
+            self._name_edits[(g.skey, g.sid)] = (ed_ship, ed_skin)
+            self._ship_edits.setdefault(g.skey, []).append(ed_ship)
+
+        # 同角色的多个换装：角色名输入同步，避免重复填写
+        for edits in self._ship_edits.values():
+            if len(edits) < 2:
+                continue
+            for e in edits:
+                def _sync(_text, _src=e, _all=edits):
+                    for other in _all:
+                        if other is not _src:
+                            other.blockSignals(True)
+                            other.setText(_src.text())
+                            other.blockSignals(False)
+                e.textChanged.connect(_sync)
+
+        for it in bad:
+            ed = QLineEdit()
+            ed.setPlaceholderText("目标相对路径（如 painting/xxx/yyy/a.png），留空跳过")
+            self.form.addRow(f"[异常] {it.name} — {it.error}", ed)
+            self._bad_edits.append((it, ed))
+
+        if not groups and not bad:
+            no = QLabel("没有找到 __blhx__ 抓取文件。请先用帮助页的油猴脚本抓取角色素材。")
+            no.setObjectName("hint")
+            self.form.addRow(no)
+
+    def do_import(self):
+        if not self.result or not self.win.lib:
+            return
+        src = self.ed_src.text().strip()
+        data_dir = self.win.lib.data_dir
+        groups = list(self.result["groups"])
+        names = {}
+        for g in groups:
+            ed_ship, ed_skin = self._name_edits[(g.skey, g.sid)]
+            names[(g.skey, g.sid)] = {"ship_name": ed_ship.text().strip() or g.skey,
+                                      "skin_name": ed_skin.text().strip() or g.skin_name}
+
+        by_key = {(g.skey, g.sid): g for g in groups}
+        for it, ed in self._bad_edits:
+            rel = ed.text().strip().replace("\\", "/")
+            if not rel:
+                continue
+            if rel.startswith("/") or ".." in rel.split("/") or ":" in rel:
+                QMessageBox.warning(self, APP_TITLE, f"目标路径不合法：{rel}")
+                return
+            segs = rel.split("/")
+            g = by_key.get((segs[1], segs[2])) if len(segs) >= 3 else None
+            if g is None:
+                QMessageBox.warning(
+                    self, APP_TITLE,
+                    f"「{it.name}」的目标路径未对应本次识别到的角色/换装，已跳过：{rel}")
+                continue
+            it.rel = rel
+            it.error = ""
+            g.files.append(it)
+
+        res = auto_import.execute_import(src, data_dir, self.win.lib.index,
+                                         groups, names)
+        if not res["index_ok"]:
+            QMessageBox.warning(self, APP_TITLE, f"写入 index.json 失败：{res['index_err']}")
+            return
+        self.result_summary = res
+        self.imported_groups = groups
+        self.accept()
 
 
 class SettingsWindow(QMainWindow):
@@ -610,6 +808,15 @@ class SettingsWindow(QMainWindow):
         row_d.addWidget(self.btn_reload)
         f5.addRow("数据目录", row_d)
 
+        row_i = QHBoxLayout()
+        self.btn_auto_import = QPushButton("自动导入…")
+        self.btn_auto_import.clicked.connect(self.auto_import)
+        row_i.addWidget(self.btn_auto_import)
+        lbl_i = QLabel("把浏览器下载目录中的 __blhx__ 抓取文件导入数据目录，并自动登记新角色/换装")
+        lbl_i.setObjectName("hint")
+        row_i.addWidget(lbl_i, 1)
+        f5.addRow("素材导入", row_i)
+
         row_m = QHBoxLayout()
         self.btn_scan = QPushButton("扫描素材")
         self.btn_scan.clicked.connect(lambda: self.scan_library(False))
@@ -816,21 +1023,24 @@ class SettingsWindow(QMainWindow):
 <li><b>装脚本</b>：打开 Tampermonkey 管理面板 → 添加新脚本 → 全选粘贴脚本内容 → 保存
 （或把 .user.js 文件拖进浏览器窗口按提示安装）。</li>
 <li><b>抓素材</b>：浏览器打开 <code>https://antiochus.dev</code>，搜索角色名进入角色页
-（地址形如 <code>/ship/19904/qiershazhi_3</code>）。页面右下角会出现「碧蓝航线素材抓取器」面板，
-点「<b>抓取本页素材</b>」，等日志跑完（每个文件间隔约 2 秒，防风控，不要调小）。</li>
+（地址形如 <code>/ship/19904/qiershazhi_3</code>）。页面右下角会出现「碧蓝航线素材抓取器」面板，直接点「<b>抓取本页素材</b>」即可
+（自动识别当前页的角色/换装，无需手填 ID），等日志跑完（每个文件间隔约 2 秒，防风控，不要调小）。</li>
 <li><b>导入</b>：文件会依次出现在浏览器「下载」文件夹，文件名以 <code>__blhx__</code> 开头：
 <pre>__blhx__painting@@qiershazhi@@qiershazhi_3@@qiershazhi_3.png
 __blhx__spine@@qiershazhi@@qiershazhi_3@@qiershazhi_3@@qiershazhi_3B.skel
 __blhx__thumb@@qiershazhi@@qiershazhi_3.webp</pre>
-<b>推荐</b>：点上方「<b>复制「导入」提示词</b>」粘贴给 AI 助手，它会自动整理进数据目录并烘焙。<br>
-<b>手动</b>：去掉 <code>__blhx__</code> 前缀、把 <code>@@</code> 换成目录分隔符，就是文件在数据目录里的相对路径。
+<b>推荐：点「显示与数据」→「自动导入…」</b>（默认读取浏览器下载目录，也可浏览选择别的目录）：
+程序会按文件名自动移动全部 <code>__blhx__</code> 文件到数据目录；新角色/新换装弹窗填写中文名并自动登记进
+<code>index.json</code>（自动备份原索引）；和谐版自动建独立换装条目；完成后刷新素材库并弹出烘焙对话框预勾选新项。<br>
+<b>兜底</b>：点上方「<b>复制「导入」提示词</b>」粘贴给 AI 助手整理。<br>
+<b>手动规则</b>：去掉 <code>__blhx__</code> 前缀、把 <code>@@</code> 换成目录分隔符，就是文件在数据目录里的相对路径。
 例如 <code>__blhx__spine@@yanusi@@yanusi_4@@yanusi_4@@yanusi_4.skel</code> →
 <code>{data_dir}\\spine\\yanusi\\yanusi_4\\yanusi_4\\yanusi_4.skel</code></li>
-<li><b>刷新</b>：回到「显示与数据」页点「扫描素材」；动态立绘再点「生成动态立绘缓存」烘焙。</li>
+<li><b>烘焙</b>：自动导入完成后会弹出「生成动态立绘缓存」对话框并预勾选新导入的动态立绘，点「开始烘焙」即可。</li>
 </ol>
 <p><b>文件名后缀含义</b>：<code>_hx</code> = 和谐版，<code>_n</code> = 无背景立绘
 （脚本会把所有变体一起抓下来）。和谐版动态是<b>互斥变体</b>：不能和原版 skel 放同一个 spine 目录
-（会被当多层叠加），需要单独放并建独立换装条目——交给 AI 助手导入会自动处理。</p>
+（会被当多层叠加）——「自动导入…」会自动归到独立换装目录并生成「·和谐」条目。</p>
 
 <h2>数据目录结构（手动导入参考）</h2>
 <pre>{data_dir}\\
@@ -1532,6 +1742,66 @@ __blhx__thumb@@qiershazhi@@qiershazhi_3.webp</pre>
             status = "已烘焙" if os.path.exists(cache) else "待烘焙"
             out.append((name, status, skels, cache))
         return out
+
+    # ------------------------------------------------------------------ 自动导入
+    def _extra_bake_jobs(self, res: dict, groups: list) -> list:
+        """本次导入涉及的动态立绘换装 → BakeDialog 格式的待烘焙条目。"""
+        jobs = []
+        sids_by_key: dict = {}
+        for g in groups:
+            sids_by_key.setdefault(g.skey, set()).add(g.sid)
+        for ship_id in res.get("touched_ships", []):
+            ship = self.lib.ship(ship_id)
+            if not ship:
+                continue
+            want = sids_by_key.get(ship.get("key"), set())
+            for sk in ship.get("skins", []):
+                if str(sk["id"]) not in want:
+                    continue
+                r = self.lib.spine_skels(ship_id, sk["id"])
+                if not r:
+                    continue
+                skels, cache = r
+                label = f"{ship.get('name')} · {sk.get('name')}"
+                status = "已烘焙" if os.path.exists(cache) else "待烘焙"
+                jobs.append((label, status, skels, cache))
+        return jobs
+
+    def auto_import(self):
+        """从下载目录（或自选目录）自动导入 __blhx__ 文件并登记索引。"""
+        if not self.lib:
+            self.toast("请先设置数据目录", ok=False)
+            return
+        dlg = _AutoImportDialog(self, self)
+        if dlg.exec() != QDialog.Accepted or not dlg.result_summary:
+            return
+        res = dlg.result_summary
+        self.scan_library(True)
+        self.reload_library()
+        parts = [f"移动 {res['moved']} 个文件"]
+        if res["skipped_same"]:
+            parts.append(f"跳过 {res['skipped_same']} 个（目标已存在且相同）")
+        if res["conflicts"]:
+            parts.append(f"冲突 {len(res['conflicts'])} 个（目标已存在且不同，未覆盖）")
+        if res["failed"]:
+            parts.append(f"失败 {len(res['failed'])} 个")
+        text = "；".join(parts) + "\n索引已更新，素材库已刷新。"
+        if res["conflicts"]:
+            text += "\n冲突文件：" + "、".join(res["conflicts"][:5])
+        if res["failed"]:
+            text += "\n失败详情：" + "、".join(res["failed"][:3])
+        QMessageBox.information(self, APP_TITLE, text)
+        self.toast(f"自动导入完成：移动 {res['moved']} 个文件")
+
+        jobs = self._extra_bake_jobs(res, dlg.imported_groups)
+        pending = [j for j in jobs if j[1] == "待烘焙"]
+        if pending:
+            from .spine_bake import can_bake
+            ok, _msg = can_bake(self.lib.data_dir)
+            if ok:
+                BakeDialog(self, self, extra_jobs=jobs).exec()
+            else:
+                self.toast("有新增动态立绘待烘焙，请先下载 Node 运行时", ok=False)
 
     # ------------------------------------------------------------------ 素材健康检查
     def check_assets(self):

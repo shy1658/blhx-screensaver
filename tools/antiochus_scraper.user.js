@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Antiochus 碧蓝航线素材抓取器
 // @namespace    blhx-screensaver
-// @version      3.1
+// @version      3.3
 // @description  在 antiochus.dev 角色页把当前换装的素材（立绘/Live2D/动态立绘/缩略图）通过浏览器下载到「下载」文件夹。文件名以 __blhx__ 前缀编码目标路径，抓完导入数据目录即可。
 // @match        https://antiochus.dev/*
 // @connect      antiochus.dev
@@ -113,20 +113,36 @@
   }
 
   // ---------------------------------------------------------------- 主流程
-  async function runGrab(log) {
-    const m = location.pathname.match(/\/ship\/(\w+)\/(\w+)/);
-    if (!m) throw new Error('当前页面不是角色页（需要 /ship/<id>/<skin>）');
-    const shipId = m[1], skinId = m[2];
+  function parseLocation() {
+    // 兼容 /ship/<id>/<skin> 及其后缀斜杠、query、hash、带连字符的 id
+    const m = location.pathname.match(/\/ship\/([^/?#]+)\/([^/?#]+)/);
+    if (!m) return null;
+    try {
+      return { shipId: decodeURIComponent(m[1]),
+               skinId: decodeURIComponent(m[2].replace(/\/+$/, '')) };
+    } catch (_) {
+      return { shipId: m[1], skinId: m[2].replace(/\/+$/, '') };
+    }
+  }
+
+  async function fetchCatalog() {
+    try {
+      return JSON.parse(new TextDecoder().decode(
+        await pageFetch(BASE + '/catalog.json', { cache: 'force-cache' })));
+    } catch (_) {
+      return JSON.parse(new TextDecoder().decode(
+        await pageFetch(BASE + '/catalog.json')));
+    }
+  }
+
+  async function runGrab(log, shipId, skinId) {
+    if (!shipId || !skinId) {
+      throw new Error('无法确定角色/换装：请在面板中填写舰船 ID 与换装 ID，或打开 /ship/<id>/<skin> 页面（当前路径 ' + location.pathname + '）');
+    }
     log(`舰船 ${shipId} / 换装 ${skinId}`);
 
     log('获取清单（catalog.json，页面缓存优先）…');
-    let catBuf;
-    try {
-      catBuf = await pageFetch(BASE + '/catalog.json', { cache: 'force-cache' });
-    } catch (_) {
-      catBuf = await pageFetch(BASE + '/catalog.json');
-    }
-    const cat = JSON.parse(new TextDecoder().decode(catBuf));
+    const cat = await fetchCatalog();
     const { tasks, skin } = buildTasks(cat, shipId, skinId);
     if (!tasks.length) throw new Error('该换装没有可抓的资源');
     log(`共 ${tasks.length} 个资源，开始抓取（每个间隔 ${DELAY_MS}ms）…`);
@@ -175,7 +191,7 @@
     box.innerHTML = `
       <div style="font-weight:600;margin-bottom:8px;">碧蓝航线素材抓取器</div>
       <button id="blhx-grab-btn" style="background:#2f6bff;color:#fff;border:none;border-radius:6px;
-        padding:7px 18px;cursor:pointer;font-size:13px;">抓取本页素材 → 数据目录</button>
+        padding:7px 18px;cursor:pointer;font-size:13px;">抓取本页素材 → 浏览器下载</button>
       <button id="blhx-grab-hide" style="background:#f0f2f5;border:1px solid #d5dae2;border-radius:6px;
         padding:7px 10px;cursor:pointer;margin-left:6px;">隐藏</button>
       <div id="blhx-grab-log" style="margin-top:8px;max-height:220px;overflow-y:auto;
@@ -191,8 +207,12 @@
       const btn = document.getElementById('blhx-grab-btn');
       btn.disabled = true;
       try {
-        log('检查本地服务…');
-        await runGrab(log);
+        const p = parseLocation();
+        if (!p) {
+          throw new Error('当前不是角色换装页：请打开形如 /ship/19904/qiershazhi_3 的页面后点抓取（当前路径 ' + location.pathname + '）');
+        }
+        log('开始抓取本页（页面上下文，无需本地服务）…');
+        await runGrab(log, p.shipId, p.skinId);
       } catch (e) {
         log('✗ ' + e.message);
       } finally {
