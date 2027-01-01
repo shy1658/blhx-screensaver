@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# PyInstaller 中间产物与输出（exe 通过 GitHub Release 分发）
+build/
+dist/
+*.spec
+
+# Node
+node_modules/
+
+# 素材与本地运行数据（不入库）
+*.spbk
+*.part
+edge-cdp-profile*/
+settings.lock
+catalog.json
+
+# 临时
+_*.py
+_*.txt

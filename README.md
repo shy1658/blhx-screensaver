@@ -1,0 +1,110 @@
+# 碧蓝航线屏保（Windows 系统屏保）
+
+把游戏内「待机屏保（Idle Screen）」做成 Windows 第三方屏保：全屏置顶、右下角时钟（版式与游戏一致）、
+显示秘书组所选角色的 Live2D / 动态立绘（Spine）/ 静态立绘。
+
+**触发由 Windows 系统屏保机制负责**：安装后 Windows 按设定的无操作时间自动调用屏保，
+播放器/浏览器播放视频时会主动阻止屏保（防误触天然成立），设置端无需常驻后台。
+
+## 目录结构
+
+```
+blhx_screensaver/
+├─ main_settings.py         单一入口（无参=设置界面；/s /p /c=被系统作为屏保调用）
+├─ main_screensaver.py      屏保逻辑（/s 全屏、/c 设置、/p 控制面板预览）
+├─ app/
+│  ├─ config.py             配置（%APPDATA%\BLHXScreensaver\config.json）
+│  ├─ library.py            读取数据目录 index.json，解析角色/换装 → 渲染规格
+│  ├─ scanner.py            数据目录扫描（素材可用性 / 未登记检测）
+│  ├─ clock.py              时钟叠加层（右下角，12 小时制 + 日期 + 电量）
+│  ├─ background.py         深色渐变 / 立绘模糊压暗 / 自定义图片
+│  ├─ screensaver.py        屏保主窗口（全屏置顶、键盘任意键退出、鼠标不退出）
+│  ├─ sys_saver.py          Windows 系统屏保集成（注册表 + 自复制 .scr 副本）
+│  ├─ spine_bake.py         Spine 缓存烘焙（调用 Node + spine-core）与 Node 运行时下载
+│  ├─ settings_app.py       设置端界面（秘书组、烘焙队列、素材健康检查、引导）
+│  └─ render/
+│     ├─ spine_view.py      动态立绘（.spbk 帧缓存 + QOpenGLWidget，后台解析加载）
+│     ├─ glbg.py            GL 背景层（画进 OpenGL，避免遮罩问题）
+│     ├─ live2d_view.py     Live2D（live2d-py + QOpenGLWidget）
+│     └─ static_view.py     静态立绘
+├─ resources/index.json     内置角色/换装索引（首次引导时释放到数据目录）
+├─ tools/
+│  ├─ antiochus_scraper.user.js   油猴抓取脚本（浏览器下载素材，详见程序帮助页）
+│  └─ spine_helper/         烘焙脚本（bake.mjs + @esotericsoftware/spine-core + node_modules）
+├─ build.py                 PyInstaller 打包（onefile，单 exe）
+└─ catalog.json             站点目录原始数据（重建 index.json 的数据源，本地保留、不入库）
+```
+
+## 素材获取
+
+程序内「帮助」页有完整教程：油猴脚本（Tampermonkey）在 antiochus.dev 角色页一键抓取 →
+文件进浏览器下载目录 → 「导入」给 AI 助手或按目录规则手动放置 → 扫描 → 烘焙。
+帮助页还包含：AI 修复提示词模板（索引登记 / 导入 / 和谐版变体规则）、素材健康检查入口。
+
+## 数据目录（不打包进 exe，可自由配置）
+
+```
+<数据目录>/
+├─ index.json                     角色/换装索引（首次引导可自动释放内置索引）
+├─ thumb/<角色拼音>/<换装拼音>.webp
+├─ painting/<角色拼音>/<换装拼音>/<资源key>.png
+├─ live2d/<角色拼音>/<换装拼音>/<资源key>/<model3.json + moc3 + 贴图 + 动作 + 物理>
+├─ spine/<角色拼音>/<换装拼音>/<资源key>/<skel + atlas + png>
+└─ spine_cache/.../*.spbk         动态立绘烘焙缓存（烘焙生成）
+```
+
+默认探测顺序：`D:\BLHX` → `%ProgramData%\BLHXScreensaver\assets` → `%APPDATA%\BLHXScreensaver\assets`，
+也可在设置端「数据目录」里指定（选空目录会自动释放内置索引）。
+
+渲染优先级：**Live2D → 动态立绘（Spine）→ 静态立绘**；某类型文件缺失自动降级。
+
+## 运行与安装
+
+```bash
+# 开发环境（Python 3.12+，Windows 10 1809+ / x64）
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+# 烘焙依赖（Node 侧）
+cd tools/spine_helper && npm install && cd ../..
+
+# 开发运行
+python main_settings.py               # 设置界面
+python main_screensaver.py /s         # 手动全屏屏保（调试）
+
+# 打包（onefile，单 exe）
+python build.py                       # 生成 dist/BLHXScreensaverSettings.exe
+```
+
+**安装为系统屏保（二选一）**：
+
+1. 双击 `dist\BLHXScreensaverSettings.exe` → 勾选「安装为系统屏保」→ 点「保存设置」
+2. 或命令行：`BLHXScreensaverSettings.exe --install-sys`
+
+安装动作：把自身复制为 `%APPDATA%\BLHXScreensaver\BLHXScreen.scr`，并把注册表
+`HKCU\Control Panel\Desktop` 的 `SCRNSAVE.EXE` 指向它——之后 Windows
+「屏幕保护程序」下拉列表中出现 **Blhxscreen**。
+
+**等待时长 / 启用停用 / 预览**：一律在 Windows 自带的「屏幕保护程序设置」里调整
+（设置端提供了直达按钮）。该界面由系统写入屏保参数（SPI 通道），在部分受限环境里
+第三方程序无法可靠写入，因此本端不碰等待时间；防误触由 Windows 与播放器的
+「阻止屏保」机制天然处理。
+
+## 行为说明
+
+- **触发**：由 Windows 系统屏保机制负责（等待时长在「屏幕保护程序设置」里调）。
+  看视频/全屏播放时，PotPlayer、VLC、Edge、Chrome 等会主动申请「阻止屏保」，
+  Windows 自动跳过，无需配置（防误触天然成立）。
+- **控制面板预览**：`/p <预览框句柄>` 被调用时，屏保画面**嵌入**控制面板的预览框渲染
+  （SetParent 子窗口），不再弹独立小窗；控制面板关闭时自动退出。
+- **退出**：键盘任意键立即退出；**鼠标移动/点击不退出**（点击 Live2D 角色可触发触摸动作）。
+- **置顶**：窗口 TOPMOST + 每 3 秒重申一次。
+- **立刻开启屏保**：设置端「立刻开启屏保」按钮，进程内直接全屏。
+- **帧率**：30（默认）/ 60；预览窗口在后台/隐藏时自动停止渲染。
+- **卸载**：设置里取消勾选「安装为系统屏保」并保存（或把 Windows 屏保设为「无」）；
+  删除 `%APPDATA%\BLHXScreensaver\BLHXScreen.scr` 即彻底移除。
+
+## 版权
+
+游戏素材版权归蛮啾 / Yostar / bilibili 所有，本项目仅供个人自用，
+**请勿分发含素材的安装包**（exe 本身不含素材）。
