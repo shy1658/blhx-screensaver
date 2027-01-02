@@ -172,7 +172,16 @@ class BakeDialog(QDialog):
         self.setWindowTitle(f"{APP_TITLE} · 生成动态立绘缓存")
         self.resize(580, 440)
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("秘书组中的换装（勾选要烘焙的；已烘焙的重新勾选会覆盖重烘）："))
+        row_scope = QHBoxLayout()
+        row_scope.addWidget(QLabel("范围"))
+        self.cb_scope = QComboBox()
+        self.cb_scope.addItem("秘书组", "roster")
+        self.cb_scope.addItem("全部已下载换装", "all")
+        self.cb_scope.currentIndexChanged.connect(self.populate)
+        row_scope.addWidget(self.cb_scope)
+        row_scope.addStretch(1)
+        lay.addLayout(row_scope)
+        lay.addWidget(QLabel("勾选要烘焙的；已烘焙的重新勾选会覆盖重烘："))
         self.lw = QListWidget(self)
         lay.addWidget(self.lw, 1)
         self.lbl_prog = QLabel("")
@@ -194,14 +203,17 @@ class BakeDialog(QDialog):
         lay.addLayout(row)
         self.populate()
 
-    def populate(self):
+    def populate(self, *_args):
         self.lw.clear()
-        rows = self.win.collect_bake_jobs()
-        known = {r[0] for r in rows}
-        for r in self.extra_jobs:
-            if r[0] not in known:
-                rows.append(r)
-                known.add(r[0])
+        if self.cb_scope.currentData() == "all":
+            rows = self.win.collect_all_bake_jobs()
+        else:
+            rows = self.win.collect_bake_jobs()
+            known = {r[0] for r in rows}
+            for r in self.extra_jobs:
+                if r[0] not in known:
+                    rows.append(r)
+                    known.add(r[0])
         for label, status, skels, cache in rows:
             it = QListWidgetItem(f"{label}  —  {status}")
             it.setData(Qt.UserRole, (label, skels, cache))
@@ -232,6 +244,7 @@ class BakeDialog(QDialog):
         self.worker.all_done.connect(self._on_bake_all_done)
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
+        self.cb_scope.setEnabled(False)         # 烘焙中锁定范围
         for i in range(self.lw.count()):        # 烘焙中锁定勾选
             it = self.lw.item(i)
             it.setFlags(it.flags() & ~Qt.ItemIsUserCheckable)
@@ -257,6 +270,7 @@ class BakeDialog(QDialog):
     def _on_bake_all_done(self, done, skipped, failed):
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
+        self.cb_scope.setEnabled(True)
         self.lbl_prog.setText(f"烘焙结束：完成 {done} 个，未执行 {skipped} 个，失败 {len(failed)} 个")
         self.win.reload_library()
         self.populate()
@@ -273,6 +287,40 @@ class BakeDialog(QDialog):
             self.worker.stop()
             self.worker.wait(60000)     # 最多等当前一项完成
         e.accept()
+
+
+class _RegisterNamesDialog(QDialog):
+    """健康检查登记：为索引外的新船填写中文名（可留空用拼音）。"""
+
+    def __init__(self, parent, groups):
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_TITLE} · 登记新角色名称")
+        self.resize(440, 320)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("以下角色尚未登记在 index.json，可填写中文名（留空使用拼音）："))
+        form = QFormLayout()
+        self.edits = {}
+        for g in groups:
+            e = QLineEdit()
+            e.setText(g.ship_name or g.skey)
+            form.addRow(g.skey, e)
+            self.edits[g.skey] = e
+        host = QWidget()
+        host.setLayout(form)
+        lay.addWidget(host, 1)
+        row = QHBoxLayout()
+        b_ok = QPushButton("登记")
+        b_ok.setObjectName("primary")
+        b_ok.clicked.connect(self.accept)
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        row.addStretch(1)
+        row.addWidget(b_ok)
+        row.addWidget(b_cancel)
+        lay.addLayout(row)
+
+    def names(self) -> dict:
+        return {k: (e.text().strip() or k) for k, e in self.edits.items()}
 
 
 class _HealthDialog(QDialog):
@@ -293,7 +341,7 @@ class _HealthDialog(QDialog):
         for paths, desc in issues:
             self.lw.addItem(QListWidgetItem(f"{'、'.join(paths)}\n    {desc}"))
         lay.addWidget(self.lw, 1)
-        hint = QLabel("把下面的修复提示词发给 AI 助手，它会把这些素材登记进 index.json 并刷新扫描缓存：")
+        hint = QLabel("可直接点「直接登记进 index.json」一键补全；也可把下面的提示词发给 AI 助手处理：")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -302,15 +350,51 @@ class _HealthDialog(QDialog):
         self.prompt_box.setPlainText(self._build_prompt())
         lay.addWidget(self.prompt_box, 1)
         row = QHBoxLayout()
+        btn_reg = QPushButton("直接登记进 index.json")
+        btn_reg.setObjectName("primary")
+        btn_reg.setEnabled(bool(issues))
+        btn_reg.clicked.connect(self.register)
         btn_copy = QPushButton("复制修复提示词")
         btn_copy.setEnabled(bool(issues))
         btn_copy.clicked.connect(self._copy)
         btn_close = QPushButton("关闭")
         btn_close.clicked.connect(self.close)
+        row.addWidget(btn_reg)
         row.addWidget(btn_copy)
         row.addStretch(1)
         row.addWidget(btn_close)
         lay.addLayout(row)
+
+    def register(self):
+        """一键把磁盘上未登记/缺登记的素材写进 index.json 并刷新扫描。"""
+        win = self.win
+        if win is None or win.lib is None:
+            return
+        groups = auto_import.scan_unregistered_groups(self.data_dir, win.lib.index)
+        if not groups:
+            QMessageBox.information(self, APP_TITLE, "没有需要登记的素材")
+            return
+        new_ships = [g for g in groups if not g.ship_known]
+        ship_names: dict = {}
+        if new_ships:
+            dlg = _RegisterNamesDialog(self, new_ships)
+            if dlg.exec() != QDialog.Accepted:
+                return
+            ship_names = dlg.names()
+        names = {(g.skey, g.sid): {
+                     "ship_name": ship_names.get(g.skey, g.ship_name),
+                     "skin_name": g.skin_name}
+                 for g in groups}
+        new_index, _touched = auto_import.merge_into_index(
+            win.lib.index, groups, names, self.data_dir)
+        ok, err, _bak = auto_import.save_index(self.data_dir, new_index)
+        if not ok:
+            QMessageBox.warning(self, APP_TITLE, f"写入 index.json 失败：{err}")
+            return
+        win.scan_library(True)
+        win.reload_library()
+        win.toast(f"已登记 {len(groups)} 套素材到 index.json")
+        self.accept()
 
     def _build_prompt(self) -> str:
         lines = []
@@ -968,8 +1052,8 @@ class SettingsWindow(QMainWindow):
 <li><b>触发交给 Windows</b>：安装后由系统屏保机制按时调用（Windows 下拉列表显示为 Blhxscreen）；看视频/全屏播放时自动防误触</li>
 <li><b>素材管线</b>：内置油猴脚本一键抓取 antiochus.dev 档案库，浏览器下载 → 导入 → 烘焙，完整教程见「帮助」页</li>
 <li><b>自定义</b>：时钟颜色/大小、三种背景（深色渐变 / 立绘模糊 / 自定义图片）、每个换装独立的缩放与偏移（√ 标记）</li>
-<li><b>烘焙队列</b>：勾选式后台烘焙，支持覆盖重烘与失败提示</li>
-<li><b>素材健康检查</b>：检测磁盘上有但索引未登记的素材，一键生成 AI 修复提示词</li>
+<li><b>烘焙队列</b>：勾选式后台烘焙，可切换「秘书组」/「全部已下载换装」，支持覆盖重烘与失败提示</li>
+<li><b>素材健康检查</b>：检测磁盘上有但索引未登记的素材，可直接一键登记进 index.json，或复制 AI 修复提示词</li>
 </ul>
 <h2>开源与反馈</h2>
 <p>作者 GitHub：<a href="https://github.com/{APP_AUTHOR_GITHUB}">github.com/{APP_AUTHOR_GITHUB}</a>
@@ -1060,7 +1144,7 @@ __blhx__thumb@@qiershazhi@@qiershazhi_3.webp</pre>
 <h2>动态立绘烘焙</h2>
 <p>动态立绘（Spine）需要先「烘焙」——把骨骼动画预计算成帧缓存（.spbk），屏保才能播放。</p>
 <p><b>操作很简单</b>：素材加入秘书组后，点「显示与数据」页的
-<b>「生成动态立绘缓存」</b>按钮即可（已内置烘焙引擎，只对秘书组里的角色执行）。</p>
+<b>「生成动态立绘缓存」</b>按钮即可（已内置烘焙引擎；弹窗里可切换「秘书组」或「全部已下载换装」）。</p>
 <table>
 <tr><th>情况</th><th>程序行为</th></tr>
 <tr><td>本机没有 Node 运行时</td><td>弹窗提示，并给出「下载 Node 运行时」入口（一键下载到数据目录，免安装）</td></tr>
@@ -1741,6 +1825,26 @@ __blhx__thumb@@qiershazhi@@qiershazhi_3.webp</pre>
             skels, cache = r
             status = "已烘焙" if os.path.exists(cache) else "待烘焙"
             out.append((name, status, skels, cache))
+        return out
+
+    def collect_all_bake_jobs(self) -> list:
+        """收集数据目录里所有可用换装的动态立绘烘焙状态（不限于秘书组）。"""
+        out = []
+        if not self.lib:
+            return out
+        for ship in self.lib.ships():
+            sid = str(ship["id"])
+            for skin_id in sorted(self._avail.get(sid, set())):
+                r = self.lib.spine_skels(sid, skin_id)
+                if not r:
+                    continue
+                skels, cache = r
+                skin = self.lib.skin(sid, skin_id)
+                label = (f"{ship.get('name') or sid} · "
+                         f"{(skin or {}).get('name') or skin_id}")
+                status = "已烘焙" if os.path.exists(cache) else "待烘焙"
+                out.append((label, status, skels, cache))
+        out.sort(key=lambda x: x[0])
         return out
 
     # ------------------------------------------------------------------ 自动导入

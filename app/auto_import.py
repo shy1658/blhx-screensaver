@@ -207,7 +207,7 @@ def build_skin_entry(data_dir: str, skey: str, sid: str,
         if not fn.lower().endswith(".png"):
             continue
         stem = fn[:-4]
-        nobg = "_n" in stem or "无背景" in stem
+        nobg = stem.endswith("_n") or "_n_" in stem or "无背景" in stem
         if hx and nobg:
             label = "无背景·和谐"
         elif hx:
@@ -328,10 +328,95 @@ def merge_into_index(index: dict, groups: list[Group], names: dict,
     return out, touched
 
 
+def save_index(data_dir: str, new_index: dict) -> tuple[bool, str, str]:
+    """原子写入 index.json（内容无变化不写盘、不产生备份）。返回 (ok, err, backup)。"""
+    idx_path = os.path.join(data_dir, "index.json")
+    text = json.dumps(new_index, ensure_ascii=False)
+    try:
+        old = None
+        if os.path.exists(idx_path):
+            with open(idx_path, encoding="utf-8") as f:
+                old = f.read()
+        if old == text:
+            return True, "", ""
+        bak = ""
+        if old is not None:
+            bak = idx_path + f".bak.{time.strftime('%Y%m%d_%H%M%S')}"
+            shutil.copy2(idx_path, bak)
+        tmp = idx_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, idx_path)
+        return True, "", bak
+    except Exception as e:
+        return False, str(e), ""
+
+
+def scan_unregistered_groups(data_dir: str, index: dict) -> list[Group]:
+    """扫描磁盘上存在但 index.json 未完整登记的 (角色, 换装) 分组。
+
+    与「素材健康检查」的检测口径一致：未登记换装、已登记换装的新增立绘/spine 目录、
+    以及只有缩略图的未登记条目。返回的 Group.files 为空（文件已在数据目录，无需移动）。
+    """
+    ships_by_key = {str(s.get("key")): s for s in (index or {}).get("ships", [])
+                    if s.get("key")}
+    groups: list[Group] = []
+    seen: set[tuple[str, str]] = set()
+
+    def consider(skey: str, sid: str):
+        key = (skey, sid)
+        if key in seen:
+            return
+        seen.add(key)
+        ship = ships_by_key.get(skey)
+        skin = None
+        if ship:
+            skin = next((sk for sk in ship.get("skins", [])
+                         if str(sk.get("id")) == str(sid)), None)
+        need = skin is None
+        if skin is not None:
+            pdir = os.path.join(data_dir, "painting", skey, sid)
+            known_p = {str(it.get("file")).replace("\\", "/")
+                       for it in skin.get("painting", [])}
+            for fn in _listdir(pdir):
+                if fn.lower().endswith(".png") and f"painting/{skey}/{sid}/{fn}" not in known_p:
+                    need = True
+                    break
+            if not need:
+                sdir = os.path.join(data_dir, "spine", skey, sid)
+                known_d = {str(it.get("dir")).replace("\\", "/")
+                           for it in skin.get("spine", [])}
+                for k in _subdirs(sdir):
+                    if f"spine/{skey}/{sid}/{k}" not in known_d:
+                        need = True
+                        break
+        if not need:
+            return
+        hx = sid.endswith("_hx") or str((skin or {}).get("name") or "").endswith("·和谐")
+        groups.append(Group(
+            skey=skey, sid=sid,
+            ship_known=ship is not None, skin_known=skin is not None,
+            ship_name=str((ship or {}).get("name") or skey),
+            skin_name=str((skin or {}).get("name") or (sid + ("·和谐" if hx else ""))),
+            hx=hx))
+
+    for kind in ("painting", "spine"):
+        root = os.path.join(data_dir, kind)
+        for skey in _subdirs(root):
+            for sid in _subdirs(os.path.join(root, skey)):
+                consider(skey, sid)
+    troot = os.path.join(data_dir, "thumb")
+    for skey in _subdirs(troot):
+        for fn in _listdir(os.path.join(troot, skey)):
+            if fn.lower().endswith(".webp"):
+                consider(skey, fn[:-5])
+    return groups
+
+
 def execute_import(src_dir: str, data_dir: str, index: dict,
                    groups: list[Group], names: dict,
                    progress_cb=None) -> dict:
-    """写索引并移动文件。返回统计结果。"""
+    """移动文件并写索引。返回统计结果。"""
     os.makedirs(data_dir, exist_ok=True)
     moved, skipped_same, conflicts, failed = 0, 0, [], []
     all_items = [it for g in groups for it in g.files]
@@ -359,18 +444,7 @@ def execute_import(src_dir: str, data_dir: str, index: dict,
 
     # 文件落盘后再生成索引：可按实际文件读取尺寸、扫描 spine/live2d 目录
     new_index, touched_ships = merge_into_index(index, groups, names, data_dir)
-    idx_path = os.path.join(data_dir, "index.json")
-    bak = idx_path + f".bak.{time.strftime('%Y%m%d_%H%M%S')}"
-    try:
-        if os.path.exists(idx_path):
-            shutil.copy2(idx_path, bak)
-        tmp = idx_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(new_index, f, ensure_ascii=False)
-        os.replace(tmp, idx_path)
-        index_ok, index_err = True, ""
-    except Exception as e:
-        index_ok, index_err = False, str(e)
+    index_ok, index_err, bak = save_index(data_dir, new_index)
 
     return {"moved": moved, "skipped_same": skipped_same,
             "conflicts": conflicts, "failed": failed,
